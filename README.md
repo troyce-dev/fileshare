@@ -29,5 +29,9 @@ npm run build    # outputs dist/
 
 ## Deploy
 
-It's a static site. `netlify.toml` is included: connect the repository to Netlify and it builds and deploys.
-Any HTTPS host works. HTTPS is required for saving large files.
+It's a static site, and any HTTPS host works. HTTPS is required for saving large files.
+
+- **GitHub Pages:** in **Settings → Pages**, set **Source** to **GitHub Actions**. Every push to `main` then tests, builds
+  and publishes the site (`.github/workflows/pages.yml`). The repository must be public, or on a paid GitHub plan.
+  Set `VITE_ICE_SERVERS` and `VITE_PEER_SERVER` under **Settings → Secrets and variables → Actions → Variables**.
+- **Netlify:** connect the repository. `netlify.toml` has the settings.
