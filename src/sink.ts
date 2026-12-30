@@ -47,6 +47,7 @@ async function privateTarget(file: FileInfo): Promise<Target | null> {
     worker.postMessage(m, transfer);
   });
 
+  let closed = false;
   const name = `${session}.${serial++}`;
   try {
     await call({ op: 'open', name });
@@ -58,8 +59,11 @@ async function privateTarget(file: FileInfo): Promise<Target | null> {
     sink: {
       // Private windows report plenty of space, then stop at a much lower hidden limit.
       write: (data, at) => call({ op: 'write', data, at }, [data.buffer]).catch(() => { throw new Error('This device ran out of space for the file. If this is a private window, open the link in a normal one. Otherwise free up some space and try again.'); }),
-      close: () => call({ op: 'close' }).then(() => worker.terminate()),
-      abort: () => call({ op: 'abort' }).finally(() => worker.terminate()),
+      close: () => call({ op: 'close' }).then(() => { closed = true; worker.terminate(); }),
+      abort: async () => {
+        if (!closed) return call({ op: 'abort' }).finally(() => worker.terminate());
+        await (await (await navigator.storage.getDirectory()).getDirectoryHandle('drops')).removeEntry(name);
+      },
     },
     async result() {
       const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('drops');
