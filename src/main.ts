@@ -22,6 +22,8 @@ const size = (n: number) => {
   while (n >= 1000 && i < 4) { n /= 1000; i++; }
   return `${n.toFixed(i < 2 || n >= 100 ? 0 : 1)} ${u[i]}`;
 };
+/** Bytes per second as megabits, the unit internet plans and speed tests use. */
+const speed = (n: number) => { const m = n * 8 / 1e6; return `${m.toFixed(m < 10 ? 1 : 0)} Mbps`; };
 const duration = (s: number) => s < 60 ? `${Math.max(1, Math.round(s))} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 
 /** Speed over the last few seconds, so the time left settles quickly after a stall. */
@@ -34,7 +36,7 @@ class Meter {
     while (this.pts.length > 2 && now - this.pts[0][0] > 8000) this.pts.shift();
     const [t0, n0] = this.pts[0];
     const rate = now - t0 > 1000 ? (done - n0) / ((now - t0) / 1000) : 0;
-    return `${size(done)} of ${size(total)}` + (rate > 0 ? ` · ${size(rate)}/s · ${duration((total - done) / rate)} left` : '');
+    return `${size(done)} of ${size(total)}` + (rate > 0 ? ` · ${speed(rate)} · ${duration((total - done) / rate)} left` : '');
   }
 }
 
