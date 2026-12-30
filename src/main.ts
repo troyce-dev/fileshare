@@ -1,6 +1,7 @@
-import { Peer, type DataConnection, type PeerOptions } from 'peerjs';
+import { Peer, util, type DataConnection, type PeerOptions } from 'peerjs';
 import './styles.css';
 import { ReceiveJob, SendSession, parseMeta, type FileInfo, type Pipe } from './transfer';
+import { FIRST_BUFFER, LANE_BUFFER, Lanes, pipeFor, wanted } from './lanes';
 import { cleanUp, openTarget, type Target } from './sink';
 
 const app = document.getElementById('drop')!;
@@ -79,19 +80,7 @@ function peerOptions(): PeerOptions {
   return o;
 }
 
-function pipeFor(conn: DataConnection): Pipe {
-  const HIGH = 4 * 1024 * 1024;
-  const dc = conn.dataChannel;
-  dc.bufferedAmountLowThreshold = HIGH / 2;
-  return {
-    send: (d) => dc.send(d as string),
-    ready: () => dc.readyState !== 'open' || dc.bufferedAmount < HIGH ? Promise.resolve() : new Promise((res) => {
-      const go = () => { dc.removeEventListener('bufferedamountlow', go); dc.removeEventListener('close', go); res(); };
-      dc.addEventListener('bufferedamountlow', go);
-      dc.addEventListener('close', go);
-    }),
-  };
-}
+const rtcConfig = (): RTCConfiguration => peerOptions().config ?? util.defaultConfig;
 
 const header = () => h('header', {}, h('a', { className: 'logo', href: location.pathname }, 'File', h('b', {}, 'Share')));
 
@@ -147,19 +136,18 @@ function shareScreen(files: File[]) {
 
   let count = 0;
   const onFriend = (conn: DataConnection) => {
-    let session: SendSession | null = null;
+    let session: SendSession | null = null, lanes: Lanes | null = null;
     const p = progress(), title = h('h3', {}, 'Friend connected');
     const card = h('div', { className: 'card' }, title, p.el);
     let meter = new Meter(), shown = -1;
-    const saved = new Set<number>();
     const draw = () => {
       if (!session) return;
-      const { current, acked } = session;
+      const { current, acked, saved } = session;
       if (current < 0) p.set(0, 1, saved.size ? 'Waiting for them to pick another file.' : 'Waiting for them to start the download.');
       else {
         const f = files[current];
         if (shown !== current) { shown = current; meter = new Meter(); }
-        if (acked >= f.size) { saved.add(current); p.set(1, 1, `They have ${f.name}.` + (saved.size === files.length ? ' All done — you can close this page.' : '')); }
+        if (acked >= f.size) p.set(1, 1, `They have ${f.name}.` + (saved.size === files.length ? ' All done — you can close this page.' : ''));
         else p.set(acked, f.size, `${f.name} · ${meter.text(acked, f.size)}`);
       }
       refresh();
@@ -169,13 +157,20 @@ function shareScreen(files: File[]) {
       title.textContent = count === 1 ? 'Friend connected' : `Connection ${count}`;
       friends.prepend(card);
       status.textContent = '';
-      session = new SendSession(files, pipeFor(conn), draw);
+      const s = session = new SendSession(files, pipeFor(conn.dataChannel, FIRST_BUFFER), draw);
+      const pipes = new Map<RTCDataChannel, Pipe>();
+      lanes = new Lanes(rtcConfig(), (m) => { if (conn.open) conn.dataChannel.send(JSON.stringify(m)); }, {
+        open(dc) { const p = pipeFor(dc, LANE_BUFFER); pipes.set(dc, p); s.addLane(p); },
+        close(dc) { s.removeLane(pipes.get(dc)!); pipes.delete(dc); },
+      });
       active.add(session);
       draw();
     });
-    conn.on('data', (d) => session?.handle(d));
+    conn.on('data', (d) => { session?.handle(d); lanes?.handle(d); });
     conn.on('close', () => {
       if (!session) return;
+      const { saved } = session;
+      lanes?.close();
       session.stop();
       active.delete(session);
       refresh();
@@ -210,7 +205,7 @@ function receiveScreen(id: string) {
 
   let files: FileInfo[] | null = null;
   let pipe: Pipe | null = null, job: ReceiveJob | null = null;
-  let conn: DataConnection | null = null, peer: Peer | null = null;
+  let conn: DataConnection | null = null, peer: Peer | null = null, lanes: Lanes | null = null;
   let retry = 0, tries = 0, opening = false, lastHeard = 0;
   const rows: { button: HTMLButtonElement; needed: boolean }[] = [];
   const syncButtons = () => rows.forEach((r) => { r.button.disabled = !pipe || !!job || opening; });
@@ -218,6 +213,8 @@ function receiveScreen(id: string) {
   const again = (why: string) => {
     if (pipe) job?.detach();
     pipe = null;
+    lanes?.close();
+    lanes = null;
     syncButtons();
     if (!job && rows.length && rows.every((r) => !r.needed)) return; // got everything
     status.textContent = why;
@@ -241,15 +238,20 @@ function receiveScreen(id: string) {
         clearTimeout(giveUp);
         tries = 0;
         lastHeard = performance.now();
-        pipe = pipeFor(c);
+        pipe = pipeFor(c.dataChannel, FIRST_BUFFER);
+        lanes = new Lanes(rtcConfig(), (m) => { if (c.open) c.dataChannel.send(JSON.stringify(m)); }, {
+          data(d) { if (peer === p && job?.data(d)) lastHeard = performance.now(); },
+        });
       });
       c.on('data', (d) => {
         if (peer !== p || !pipe) return;
-        lastHeard = performance.now();
-        if (d instanceof ArrayBuffer) { job?.data(d); return; }
+        // Only new data counts as progress: repeats keep coming even when this side can't get through.
+        if (d instanceof ArrayBuffer) { if (job?.data(d)) lastHeard = performance.now(); return; }
         if (typeof d !== 'string') return;
+        lanes?.handle(d);
         const meta = parseMeta(d);
         if (meta) onMeta(meta);
+        else if (d.startsWith('{"t":"meta"')) status.textContent = 'One of these pages is out of date. Reload both and use the new link.';
         else if (d.startsWith('{"t":"error"')) job?.fail(new Error(String(JSON.parse(d).message)));
       });
       c.on('close', () => { clearTimeout(giveUp); lost('Connection lost. Reconnecting…'); });
@@ -271,6 +273,13 @@ function receiveScreen(id: string) {
     } else lastHeard = performance.now();
   }, 5000);
 
+  const openLanes = (to: Pipe) => { try { to.send(JSON.stringify({ t: 'lanes', n: wanted() })); } catch { /* reconnecting will ask again */ } };
+  const begin = (j: ReceiveJob, to: Pipe) => {
+    openLanes(to);
+    lastHeard = performance.now();
+    j.attach(to, rows.flatMap((r, i) => r.needed ? [] : [i]));
+  };
+
   const onMeta = (meta: FileInfo[]) => {
     if (!files) {
       files = meta;
@@ -278,14 +287,14 @@ function receiveScreen(id: string) {
       list.replaceChildren(...meta.map((f, i) => row(f, i)));
     }
     status.textContent = 'Connected.';
-    if (job && pipe) job.attach(pipe);
+    if (job && pipe) begin(job, pipe);
     syncButtons();
   };
 
   const row = (f: FileInfo, i: number) => {
     const p = progress(), actions = h('div', { className: 'row' }), note = h('p', { className: 'small', role: 'status' });
     const button = h('button', { className: 'btn', onclick: () => void start() }, 'Download') as HTMLButtonElement;
-    const cancel = h('button', { className: 'btn ghost', onclick: () => job?.fail(new Error('Cancelled.')) }, 'Cancel');
+    const cancel = h('button', { className: 'btn ghost', onclick: () => job?.cancel() }, 'Cancel');
     const state = { button, needed: true };
     rows.push(state);
     p.el.hidden = true;
@@ -298,6 +307,7 @@ function receiveScreen(id: string) {
       let target: Target | null = null;
       opening = true;
       syncButtons();
+      if (pipe) openLanes(pipe); // so they're ready by the time a place to save is chosen
       try { target = await openTarget(f); }
       catch (e) { note.textContent = (e as Error).message; note.classList.add('bad'); }
       opening = false;
@@ -312,7 +322,7 @@ function receiveScreen(id: string) {
       syncButtons();
       setBusy(true);
       lastHeard = performance.now();
-      if (pipe) mine.attach(pipe);
+      if (pipe) begin(mine, pipe);
       try {
         await mine.done;
         const file = await target.result();
